@@ -15,7 +15,7 @@ class MultiModalDepDet(BaseNet):
 
     def __init__(self, audio_input_size=161, video_input_size=161, mm_input_size=128, 
                  mm_output_sizes=[128, 256, 768], 
-                 fusion='ia', num_heads=4):
+                 fusion='ia', num_heads=4, pretrained=True):
         super().__init__()
 
         self.fusion  =   fusion
@@ -23,10 +23,15 @@ class MultiModalDepDet(BaseNet):
         self.conv_audio = nn.Conv1d(audio_input_size, mm_input_size, 1, padding=0, dilation=1, bias=False)
         self.conv_video = nn.Conv1d(video_input_size, mm_input_size, 1, padding=0, dilation=1, bias=False)
         
-        self.audio_model = AudioTransformerModel(input_tdim=audio_input_size, 
-                                                    label_dim=2, audioset_pretrain=True)
+        self.audio_model = AudioTransformerModel(
+            input_tdim=audio_input_size if pretrained else 1024,
+            label_dim=2,
+            imagenet_pretrain=pretrained,
+            audioset_pretrain=pretrained,
+            legacy_autocast=pretrained,
+        )
         
-        self.visual_model = GenerateVisualModel(temporal_layers=6, number_class=2)
+        self.visual_model = GenerateVisualModel(temporal_layers=6, number_class=2, pretrained=pretrained)
 
         # Initialize mutual transformer for crossing and fusing: video & audio
         self.mutualtransformer = MutualTransformer(a_d=145, v_d=128)

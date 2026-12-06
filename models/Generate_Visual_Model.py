@@ -53,7 +53,7 @@ class VisualPatchEmbed(nn.Module):
         return self.proj(x)  # outputs [B, seq_length, embed_dim]
 
 class GenerateVisualModel(nn.Module):
-    def __init__(self, temporal_layers=6, number_class=10):
+    def __init__(self, temporal_layers=6, number_class=10, pretrained=True):
         super().__init__()
         self.temporal_layers = temporal_layers
         self.number_class = number_class
@@ -84,7 +84,7 @@ class GenerateVisualModel(nn.Module):
         self.embed_dim = 768
 
         # Build the visual model branch.
-        self._build_visual_model()
+        self._build_visual_model(pretrained=pretrained)
 
         # For visual-only, replace the patch embedding with a linear projection.
         self.visual_model.patch_embed = VisualPatchEmbed(in_dim=self.visual_in_dim, embed_dim=self.embed_dim)
@@ -93,7 +93,8 @@ class GenerateVisualModel(nn.Module):
         self.visual_model.pos_embed = nn.Parameter(torch.randn(1, num_tokens, self.embed_dim))
 
     def _build_visual_model(self, model_name='vit_base_patch16', drop_path_rate=0.1, global_pool=False,
-                           mask_2d=True, use_custom_patch=False, ckpt_path='../pretrained_models/visualmae_pretrained.pth'):
+                           mask_2d=True, use_custom_patch=False, ckpt_path='../pretrained_models/visualmae_pretrained.pth',
+                           pretrained=True):
         
         # Create the visual model with the desired sequence length.
         self.visual_model = visual_models_vit.__dict__[model_name](
@@ -106,6 +107,8 @@ class GenerateVisualModel(nn.Module):
         
         # Override pos_embed to match our desired shape: [1, visual_seq_len + 1, embed_dim]
         self.visual_model.pos_embed = nn.Parameter(torch.randn(1, self.visual_seq_len + 1, self.embed_dim))
+        if not pretrained:
+            return
         
         # Allow argparse.Namespace for safe unpickling.
         torch.serialization.add_safe_globals([argparse.Namespace])

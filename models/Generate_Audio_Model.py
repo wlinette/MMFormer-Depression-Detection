@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 from torch.amp import autocast 
 import os
-import wget
+from contextlib import nullcontext
 os.environ['TORCH_HOME'] = '../pretrained_models'
 import timm
 from timm.models.layers import to_2tuple, trunc_normal_
@@ -30,13 +30,14 @@ class PatchEmbed(nn.Module):
         return x
 
 class AudioTransformerModel(nn.Module):
-    def __init__(self, label_dim=527, fstride=10, tstride=10, input_fdim=128, input_tdim=1024, imagenet_pretrain=True, audioset_pretrain=False, model_size='base384', verbose=False):
+    def __init__(self, label_dim=527, fstride=10, tstride=10, input_fdim=128, input_tdim=1024, imagenet_pretrain=True, audioset_pretrain=False, model_size='base384', verbose=False, legacy_autocast=True):
         super(AudioTransformerModel, self).__init__()
         assert timm.__version__ == '0.4.5', 'Please use timm == 0.4.5'
         timm.models.vision_transformer.PatchEmbed = PatchEmbed
 
         self.fstride = fstride
         self.tstride = tstride
+        self.legacy_autocast = legacy_autocast
 
         # Define downsampling layers: audio
         self.audio_downsample = nn.Sequential(
@@ -79,6 +80,7 @@ class AudioTransformerModel(nn.Module):
                 self.v.pos_embed = nn.Parameter(torch.cat([self.v.pos_embed[:, :2, :].detach(), new_pos_embed.flatten(2).transpose(1, 2)], dim=1))
             else:
                 self.base_pos_embed = None
+                self.position_grid_shape = (f_dim, t_dim)
                 new_pos_embed = nn.Parameter(torch.zeros(1, self.v.patch_embed.num_patches + 2, self.original_embedding_dim))
                 self.v.pos_embed = new_pos_embed
                 trunc_normal_(self.v.pos_embed, std=.02)
@@ -91,6 +93,8 @@ class AudioTransformerModel(nn.Module):
 
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             if not os.path.exists('../pretrained_models/audioset_10_10_0.4593.pth'):
+                import wget
+
                 wget.download('https://www.dropbox.com/s/cv4knew8mvbrnvq/audioset_0.4593.pth?dl=1', out='../pretrained_models/audioset_10_10_0.4593.pth')
             sd = torch.load('../pretrained_models/audioset_10_10_0.4593.pth', map_location=device)
             audio_model = AudioTransformerModel(label_dim=527, fstride=10, tstride=10, input_fdim=128, input_tdim=1024, imagenet_pretrain=False, audioset_pretrain=False, model_size='base384', verbose=False)
@@ -108,8 +112,11 @@ class AudioTransformerModel(nn.Module):
         test_out = test_proj(test_input)
         return test_out.shape[2], test_out.shape[3]
 
-    @autocast('cuda')
     def forward(self, x):
+        with autocast('cuda', enabled=x.is_cuda) if self.legacy_autocast else nullcontext():
+            return self._forward(x)
+
+    def _forward(self, x):
         # print(f"1. x shape: {x.shape}")
         x = self.audio_downsample(x.transpose(1, 2))
         # print(f"1.1. x shape: {x.shape}")
@@ -124,6 +131,10 @@ class AudioTransformerModel(nn.Module):
         num_patches = f_dim * t_dim
 
         current_base_pos_embed = self.base_pos_embed
+        if current_base_pos_embed is None:
+            current_base_pos_embed = self.v.pos_embed[:, 2:, :].transpose(1, 2).reshape(
+                1, self.original_embedding_dim, *self.position_grid_shape
+            )
         new_pos_embed = torch.nn.functional.interpolate(current_base_pos_embed, size=(f_dim, t_dim), mode='bilinear')
         new_pos_embed = new_pos_embed.flatten(2).transpose(1, 2)
 

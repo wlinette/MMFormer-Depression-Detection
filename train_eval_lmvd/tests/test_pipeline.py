@@ -3,18 +3,15 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import torch
 
-from datasets_process.lmvd_prepared import SPLITS, PreparedLMVD, collate, read_manifest, sha256
+from datasets_process.lmvd_prepared import SPLITS, PreparedLMVD, collate, read_manifest
 from datasets_process.prepare_lmvd import LANDMARKS, assign_splits, prepare_pair
-from train_eval_lmvd import evaluate_lmvd, train_lmvd
-from train_eval_lmvd.kaggle_session import restore_output
-from train_eval_lmvd.make_notebook import build
+from train_eval_lmvd import evaluate_lmvd, train_local
 
 
 class PipelineTests(unittest.TestCase):
@@ -87,37 +84,22 @@ class PipelineTests(unittest.TestCase):
                     np.save(root / audio, np.full((2, 128), index, dtype=np.float32))
                     np.save(root / video, np.full((3, 136), label, dtype=np.float32))
                     records[split].append((sample, label, audio, video))
-            args = SimpleNamespace(
-                data=root, output=run, device="cpu", precision="fp32", epochs=2,
-                stop_after_epoch=1, session_seconds=3600, batch_size=2, micro_batch_size=1,
-                heads=4, seed=2025, learning_rate=1e-5, weight_decay=0.1,
-                workers=0, resume=False, smoke_test=False, kaggle_backup=None,
-                manifest_sha256="fixture", allow_precision_change=False,
-            )
+            command = [
+                "--data", str(root), "--output", str(run), "--device", "cpu",
+                "--epochs", "2", "--batch-size", "2", "--micro-batch-size", "1",
+                "--manifest-sha256", "fixture",
+            ]
             manifest = (records, "fixture")
             with (
-                patch.object(train_lmvd, "read_manifest", return_value=manifest),
-                patch.object(train_lmvd, "build_model", side_effect=build_model),
+                patch.object(train_local, "read_manifest", return_value=manifest),
+                patch.object(train_local, "build_model", side_effect=build_model),
                 patch.object(evaluate_lmvd, "read_manifest", return_value=manifest),
                 patch.object(evaluate_lmvd, "build_model", side_effect=build_model),
             ):
-                train_lmvd.run(args)
+                train_local.run(train_local.parse_args([*command, "--stop-after-epoch", "1"]))
                 self.assertTrue((run / "last.pt").is_file())
                 self.assertFalse((run / "metrics.json").exists())
-                saved = torch.load(run / "last.pt", weights_only=True)
-                receipt = {
-                    "epoch": 1, "config": saved["config"], "files": {
-                        name: {"bytes": (run / name).stat().st_size, "sha256": sha256(run / name)}
-                        for name in train_lmvd.BACKUP_FILES
-                    },
-                }
-                restored = root / "restored"
-                snapshot = restore_output(run, restored, "fixture", receipt)
-                self.assertEqual(snapshot["epoch"], 1)
-                self.assertEqual(sha256(restored / "last.pt"), receipt["files"]["last.pt"]["sha256"])
-                run = args.output = restored
-                args.resume, args.stop_after_epoch = True, 2
-                train_lmvd.run(args)
+                train_local.run(train_local.parse_args([*command, "--resume"]))
                 weights = run / "best_model.pt"
                 self.assertTrue(weights.samefile(run / "best.pt"))
                 metrics = evaluate_lmvd.evaluate_checkpoint(root, weights, torch.device("cpu"), history_path=run / "history.csv")
@@ -126,21 +108,20 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(metrics[key], final[key])
                 self.assertEqual(metrics["test_samples"], 2)
 
-    def test_kaggle_notebook_has_versioned_inputs(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "lmvd.ipynb"
-            build(SimpleNamespace(
-                output=output, mode="train", kernel="owner/lmvd", dataset="owner/lmvd-data/1",
-                backup=None, backup_input=None, persistence="output", previous_notebook="owner/lmvd/2",
-                expected_previous_epoch=7, manifest_sha256="a" * 64, zip_sha256=None,
-                precision="auto", allow_precision_change=False, stop_after_epoch=8, session_hours=1,
-            ))
-            metadata = json.loads(output.with_name("kernel-metadata.json").read_text())
-            self.assertTrue(metadata["is_private"])
-            self.assertEqual(metadata["dataset_sources"], ["owner/lmvd-data/1"])
-            self.assertEqual(metadata["kernel_sources"], ["owner/lmvd/2"])
-            for cell in json.loads(output.read_text())["cells"]:
-                compile("".join(cell["source"]), output.name, "exec")
+    def test_local_device_selection(self):
+        args = train_local.parse_args(["--data", "dataset", "--output", "runs/lmvd"])
+        self.assertEqual(args.device, "auto")
+        self.assertEqual(args.stop_after_epoch, args.epochs)
+        with (
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(torch.backends.mps, "is_available", return_value=False) as mps,
+        ):
+            self.assertEqual(train_local.select_device(args.device).type, "cpu")
+            with self.assertRaisesRegex(RuntimeError, "CUDA no está disponible"):
+                train_local.select_device("cuda")
+            mps.return_value = True
+            self.assertEqual(train_local.select_device(args.device).type, "mps")
+            self.assertEqual(train_local.select_device("cpu").type, "cpu")
 
 
 if __name__ == "__main__":

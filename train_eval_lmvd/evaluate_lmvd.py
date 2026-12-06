@@ -9,7 +9,9 @@ import torch
 
 from datasets_process.lmvd_prepared import read_manifest, sha256
 
-from .train_lmvd import ARCHITECTURE, build_model, save_json, set_seed, test_metrics
+from .train_local import (
+    ARCHITECTURE, DEVICE_CHOICES, build_model, save_json, select_device, set_seed, supports_bf16, test_metrics,
+)
 
 
 def evaluate_checkpoint(data, weights, device, batch_size=None, history_path=None, expected_sha256=None):
@@ -36,9 +38,7 @@ def evaluate_checkpoint(data, weights, device, batch_size=None, history_path=Non
             raise ValueError("El checkpoint no coincide con la mejor época del historial.")
         metrics.update(completed_epochs=len(history), validation_f1_macro=float(best["val_f1_macro"]))
     config["micro_batch_size"] = batch_size or config["micro_batch_size"]
-    if config["precision"] == "bf16" and (
-        device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)
-    ):
+    if config["precision"] == "bf16" and not supports_bf16(device):
         config["precision"] = "fp32"
     set_seed(config["seed"])
     model = build_model(config["heads"], device)
@@ -56,15 +56,13 @@ def main():
     parser.add_argument("--history", type=Path, help="Historial de la corrida para verificar la selección")
     parser.add_argument("--weights-sha256", help="Huella esperada del checkpoint")
     parser.add_argument("--output", type=Path, required=True, help="Ruta del JSON de métricas")
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--device", choices=DEVICE_CHOICES, default="auto", help="Auto elige CUDA, MPS o CPU")
     parser.add_argument("--batch-size", type=int)
     args = parser.parse_args()
     if args.batch_size is not None and args.batch_size < 1:
         parser.error("--batch-size debe ser positivo.")
-    if args.device == "cuda" and not torch.cuda.is_available():
-        parser.error("CUDA no está disponible.")
     metrics = evaluate_checkpoint(
-        args.data, args.weights, torch.device(args.device), args.batch_size, args.history, args.weights_sha256,
+        args.data, args.weights, select_device(args.device), args.batch_size, args.history, args.weights_sha256,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     save_json(args.output, metrics)

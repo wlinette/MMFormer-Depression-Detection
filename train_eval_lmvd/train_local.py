@@ -1,4 +1,4 @@
-"""Train MMFformer on the fixed prepared LMVD split."""
+"""Entrena MMFformer en local con las particiones fijas de LMVD."""
 import argparse
 import csv
 import json
@@ -21,7 +21,8 @@ from datasets_process.lmvd_prepared import CLASSES, make_loader, read_manifest
 TARGET = 225
 ARCHITECTURE = "mmfformer-lt-dbc9c2cb3015561ee16bfb424fc6727caadfb74a"
 HISTORY_COLUMNS = ("epoch", "train_loss", "val_loss", "val_f1_macro", "learning_rate")
-BACKUP_FILES = ("last.pt", "best_model.pt", "history.csv")
+RUN_FILES = ("last.pt", "best_model.pt", "best.pt", "history.csv", "metrics.json")
+DEVICE_CHOICES = ("auto", "cpu", "cuda", "mps")
 
 
 def forward_batch(model, batch, device, precision):
@@ -150,7 +151,7 @@ def set_seed(seed):
 
 
 def verify_best(output, epoch, config):
-    best = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
+    best = torch.load(output / "best.pt", map_location="cpu", weights_only=True, mmap=True)
     if best["epoch"] != epoch:
         raise ValueError("best_model.pt y last.pt pertenecen a épocas distintas.")
     validate_resume(best["config"], config, allow_precision_change=True)
@@ -200,19 +201,30 @@ def build_model(heads, device):
     ).to(device)
 
 
+def select_device(requested):
+    if requested == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA no está disponible. Usa --device cpu o revisa tu instalación de PyTorch.")
+    if requested == "mps" and not torch.backends.mps.is_available():
+        raise RuntimeError("MPS no está disponible. Usa --device cpu o revisa tu instalación de PyTorch.")
+    return torch.device(requested)
+
+
+def supports_bf16(device):
+    return device.type == "cuda" and torch.cuda.is_bf16_supported(including_emulation=False)
+
+
 def run(args):
-    started = time.monotonic()
-    device = torch.device(args.device)
-    if device.type == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError("Activa GPU en la configuración del notebook de Kaggle.")
-        native_bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
-        print(f"GPU={torch.cuda.get_device_name()} CUDA={torch.version.cuda} BF16 nativo={native_bf16}", flush=True)
-    else:
-        native_bf16 = False
+    device = select_device(args.device)
+    native_bf16 = supports_bf16(device)
     precision = ("bf16" if native_bf16 else "fp32") if args.precision == "auto" else args.precision
     if precision == "bf16" and not native_bf16:
-        raise RuntimeError("BF16 nativo no está disponible. Usa FP32 en esta GPU.")
+        raise ValueError("BF16 requiere una GPU CUDA con soporte nativo. Usa --precision fp32.")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     records, manifest_hash = read_manifest(args.data)
@@ -224,20 +236,18 @@ def run(args):
             "learning_rate", "weight_decay",
         )
     })
-    print(f"Configuración: {config}", flush=True)
+    print(f"Dispositivo: {device}. Configuración: {config}", flush=True)
 
     last = output / "last.pt"
     if args.resume != last.is_file():
         raise ValueError("Para reanudar se requiere last.pt. Una corrida nueva requiere una carpeta sin checkpoints.")
-    if not args.resume and any((output / name).exists() for name in (*BACKUP_FILES, "metrics.json")):
+    if not args.resume and any((output / name).exists() for name in RUN_FILES):
         raise ValueError("Hay archivos de otra corrida en el directorio de salida.")
     state = None
-    saved_config = None
     history = []
     if args.resume:
-        state = torch.load(last, map_location="cpu", weights_only=True)
-        saved_config = state["config"]
-        validate_resume(saved_config, config, args.allow_precision_change)
+        state = torch.load(last, map_location="cpu", weights_only=True, mmap=True)
+        validate_resume(state["config"], config, args.allow_precision_change)
         history = state["history"]
         if not 1 <= state["epoch"] <= args.epochs or [row["epoch"] for row in history] != list(range(1, state["epoch"] + 1)):
             raise ValueError("Historial incompleto en last.pt.")
@@ -289,22 +299,11 @@ def run(args):
         print(json.dumps(report, indent=2), flush=True)
         return
 
-    backup = None
-    if args.kaggle_backup:
-        from .kaggle_backup import KaggleBackup
-        backup = KaggleBackup(args.kaggle_backup)
-        if args.resume:
-            backup.publish(output, saved_config, len(history))
     best = max(history, key=lambda row: (row["val_f1_macro"], -row["val_loss"]), default=None)
     validation = make_loader(args.data, records, "valid", args.micro_batch_size, args.seed, args.workers)
     print(f"Primera época de esta sesión: {first_epoch}", flush=True)
-    session_seconds = []
     for epoch in range(first_epoch, args.stop_after_epoch + 1):
         epoch_started = time.monotonic()
-        remaining = args.session_seconds - (epoch_started - started)
-        if session_seconds and remaining < max(session_seconds) * 1.20 + 300:
-            print(f"Pausa antes de época {epoch}: margen de sesión insuficiente.", flush=True)
-            break
         set_seed(args.seed + epoch)
         for group in optimizer.param_groups:
             group["lr"] = args.learning_rate * (0.1 ** (int(epoch >= 100) + int(epoch >= 200)))
@@ -322,33 +321,26 @@ def run(args):
             best = row
         save_epoch(output, model, optimizer, config, history, best, improved)
         print(row, flush=True)
-        if backup:
-            backup.publish(output, config, epoch)
-        session_seconds.append(time.monotonic() - epoch_started)
-        print(f"Época {epoch} guardada en {session_seconds[-1]:.1f} s.", flush=True)
+        print(f"Época {epoch} guardada en {time.monotonic() - epoch_started:.1f} s.", flush=True)
     if len(history) == args.epochs:
         metrics = finish_test(output, model, args.data, records, best["epoch"], config, device)
-        if backup:
-            backup.publish(output, config if session_seconds else saved_config, args.epochs)
         print(json.dumps(metrics, indent=2), flush=True)
     else:
         print(f"Pausa con {len(history)}/{args.epochs} épocas completas.", flush=True)
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-scratch", action="store_true", required=True)
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Continúa desde last.pt en --output")
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--manifest-sha256", help="Huella esperada del CSV de particiones")
-    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--device", choices=DEVICE_CHOICES, default="auto", help="Auto elige CUDA, MPS o CPU")
     parser.add_argument("--precision", choices=("auto", "bf16", "fp32"), default="auto")
     parser.add_argument("--amp", action="store_const", const="bf16", dest="precision", help="Alias de --precision bf16")
     parser.add_argument("--allow-precision-change", action="store_true")
     parser.add_argument("--epochs", type=int, default=TARGET)
     parser.add_argument("--stop-after-epoch", type=int, help="Última época de esta sesión. Por defecto, --epochs.")
-    parser.add_argument("--session-seconds", type=int, default=36000)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--micro-batch-size", type=int, default=2)
     parser.add_argument("--workers", type=int, default=0)
@@ -356,9 +348,8 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=2025)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--weight-decay", type=float, default=0.1)
-    parser.add_argument("--smoke-test", action="store_true")
-    parser.add_argument("--kaggle-backup", metavar="OWNER/DATASET")
-    args = parser.parse_args()
+    parser.add_argument("--smoke-test", action="store_true", help="Ejecuta un microlote de entrenamiento y otro de validación")
+    args = parser.parse_args(argv)
     if args.stop_after_epoch is None:
         args.stop_after_epoch = args.epochs
     if not 1 <= args.stop_after_epoch <= args.epochs:
@@ -367,12 +358,10 @@ def parse_args():
         parser.error("--heads debe ser divisor positivo de 128.")
     if args.micro_batch_size < 1 or args.batch_size < 1 or args.batch_size % args.micro_batch_size:
         parser.error("--batch-size debe ser un múltiplo positivo de --micro-batch-size.")
-    if args.session_seconds < 1:
-        parser.error("--session-seconds debe ser positivo.")
     if args.workers < 0:
         parser.error("--workers no puede ser negativo.")
-    if args.smoke_test and (args.resume or args.kaggle_backup):
-        parser.error("La prueba rápida utiliza una carpeta independiente y no restaura ni sube pesos.")
+    if args.smoke_test and args.resume:
+        parser.error("Usa --smoke-test en una carpeta independiente, sin --resume.")
     return args
 
 

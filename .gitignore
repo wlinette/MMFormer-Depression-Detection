@@ -169,3 +169,8 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Local LMVD data, checkpoints and run outputs
+/dataset/
+/pretrained_models/
+/runs/

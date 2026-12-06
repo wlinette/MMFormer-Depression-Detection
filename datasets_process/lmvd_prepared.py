@@ -10,7 +10,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset
 
-from .prepare_lmvd import NEGATIVE, POSITIVE
+from .lmvd_prepare_labels import NEGATIVE, POSITIVE
 
 
 CLASSES = ["normal", "depression"]

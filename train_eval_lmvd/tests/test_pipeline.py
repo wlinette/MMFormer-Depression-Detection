@@ -1,8 +1,10 @@
 import copy
 import csv
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +12,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from datasets_process.lmvd_extract_npy import extract_features_single
 from datasets_process.lmvd_prepared import SPLITS, PreparedLMVD, collate, read_manifest
 from datasets_process.prepare_lmvd import LANDMARKS, assign_splits, prepare_pair
 from train_eval_lmvd import evaluate_lmvd, train_local
@@ -51,6 +54,13 @@ class PipelineTests(unittest.TestCase):
             prepare_pair(audio, video, target)
             self.assertEqual(target.stat().st_mtime_ns, modified)
             processed = np.load(target)
+            original_output = root / "original.npy"
+            with redirect_stdout(io.StringIO()):
+                extract_features_single(video, original_output)
+            original = np.load(original_output)
+            self.assertEqual(original.dtype, np.float64)
+            self.assertEqual(processed.dtype, np.float32)
+            np.testing.assert_array_equal(processed, original.astype(np.float32))
             np.testing.assert_allclose(processed[0], (values - values.mean()) / values.std(), atol=1e-7)
             np.testing.assert_array_equal(processed[1], 0)
             np.testing.assert_allclose(processed[2], processed[0][::-1])

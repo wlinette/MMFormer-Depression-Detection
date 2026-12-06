@@ -3,12 +3,14 @@
 @author: Md Rezwanul Haque
 """
 import os
-import numpy as np
-import os
-from tqdm import tqdm
+from contextlib import nullcontext
+
 import numpy as np
 import pandas as pd
 from sklearn import preprocessing
+
+
+LANDMARKS = [f"{axis}_{i}" for axis in ("x", "y") for i in range(68)]
 
 def extract_visual_features(input_folder, output_folder):
     os.makedirs(output_folder, exist_ok=True)
@@ -28,19 +30,33 @@ def extract_visual_features(input_folder, output_folder):
 
     print(f"Features extracted successfully and saved to {output_folder}")
 
-def extract_features_single(input_file, output_file):
-    coordinates_columns = ['frame'] + ['x_' + str(i) for i in range(68)] + ['y_' + str(i) for i in range(68)]
-    data = pd.read_csv(input_file, sep=r',\s*|\s*,\s*', engine='python')
-    data = data[coordinates_columns]
-    print(data.head())
-    data = data[(data['frame']-1)%30 == 0][:]	#Downsampling the data
+def extract_features_single(input_file, output_file, *, chunksize=None, dtype=None):
+    """Downsample and standardize a landmark CSV, then write a NumPy array.
 
-    data = data.values
-    data = data[:, 1:]
+    The default reader accepts the original CSV format and keeps float64
+    output. Pass a chunksize for large files and a dtype for compact output.
+    """
+    columns = ["frame", *LANDMARKS]
+    if chunksize is None:
+        data = pd.read_csv(input_file, sep=r",\s*|\s*,\s*", engine="python")[columns]
+        print(data.head())
+        source = nullcontext((data,))
+    else:
+        source = pd.read_csv(input_file, skipinitialspace=True, usecols=columns, chunksize=chunksize)
 
-    # data = preprocessing.scale(data, axis=-1)
-    data = preprocessing.scale(data, axis=1) ## Corrected line: scale along rows
-    np.save(output_file, data)
+    with source as chunks:
+        selected = [
+            chunk.loc[(chunk["frame"] - 1) % 30 == 0, LANDMARKS].to_numpy(dtype=np.float64)
+            for chunk in chunks
+        ]
+    features = np.concatenate(selected) if selected else np.empty((0, len(LANDMARKS)))
+    if not len(features):
+        raise ValueError(f"Empty landmark sequence in {input_file}")
+    features = preprocessing.scale(features, axis=1)
+    if dtype is not None:
+        features = features.astype(dtype)
+    np.save(output_file, features, allow_pickle=False)
+
 
 if __name__ == '__main__':
     # Example usage

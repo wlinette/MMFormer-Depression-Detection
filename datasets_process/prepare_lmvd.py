@@ -9,14 +9,17 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-import pandas as pd
 
 
-POSITIVE = tuple(range(1, 602)) + tuple(range(1117, 1424))
-NEGATIVE = tuple(range(602, 1117)) + tuple(range(1425, 1825))
+if __package__:
+    from .lmvd_extract_npy import LANDMARKS, extract_features_single
+    from .lmvd_prepare_labels import NEGATIVE, POSITIVE, build_lmvd_labels
+else:
+    from lmvd_extract_npy import LANDMARKS, extract_features_single
+    from lmvd_prepare_labels import NEGATIVE, POSITIVE, build_lmvd_labels
+
+
 SPLITS = ("train", "valid", "test")
-LANDMARKS = [f"{axis}_{i}" for axis in ("x", "y") for i in range(68)]
-
 
 def index_files(folder, suffix):
     paths = {}
@@ -35,40 +38,8 @@ def index_files(folder, suffix):
 
 
 def assign_splits():
-    # Match the initial shuffle and the two class shuffles in the upstream script.
-    ids = np.array(POSITIVE + NEGATIVE)
-    shuffled = ids[np.random.RandomState(42).permutation(len(ids))]
-    for label, members in (("depression", POSITIVE), ("normal", NEGATIVE)):
-        group = shuffled[np.isin(shuffled, members)]
-        group = group[np.random.RandomState(42).permutation(len(group))]
-        train_end = len(group) * 7 // 10
-        valid_end = train_end + len(group) // 10
-        for split, split_ids in zip(
-            SPLITS, (group[:train_end], group[train_end:valid_end], group[valid_end:])
-        ):
-            for sample in split_ids:
-                yield int(sample), label, split
-
-
-def visual_features(video):
-    chunks = pd.read_csv(
-        video,
-        skipinitialspace=True,
-        usecols=["frame", *LANDMARKS],
-        chunksize=16384,
-    )
-    selected = [
-        chunk.loc[(chunk["frame"] - 1) % 30 == 0, LANDMARKS].to_numpy(dtype=np.float64)
-        for chunk in chunks
-    ]
-    features = np.concatenate(selected)
-    if not len(features) or not np.isfinite(features).all():
-        raise ValueError(f"Invalid or empty landmark sequence in {video}")
-    # Same per-row standardization as sklearn.preprocessing.scale(axis=1).
-    features -= features.mean(axis=1, keepdims=True)
-    scale = features.std(axis=1, keepdims=True)
-    scale[scale < 10 * np.finfo(scale.dtype).eps] = 1
-    return (features / scale).astype(np.float32)
+    for sample, label, split in build_lmvd_labels().itertuples(index=False, name=None):
+        yield int(sample), label, split
 
 
 def validate_array(path, width):
@@ -85,12 +56,12 @@ def prepare_pair(audio, video, target):
     if target.exists() and target.stat().st_mtime_ns >= video.stat().st_mtime_ns:
         validate_array(target, len(LANDMARKS))
         return
-    features = visual_features(video)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
         temporary = Path(output.name)
         try:
-            np.save(output, features, allow_pickle=False)
+            extract_features_single(video, output, chunksize=16384, dtype=np.float32)
             output.close()
+            validate_array(temporary, len(LANDMARKS))
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)

@@ -3,8 +3,12 @@
 @author: Md Rezwanul Haque
 """
 import pandas as pd
-import numpy as np
 from sklearn.utils import shuffle
+
+
+# The Figshare release omits sample 1424.
+POSITIVE = tuple(range(1, 602)) + tuple(range(1117, 1424))
+NEGATIVE = tuple(range(602, 1117)) + tuple(range(1425, 1825))
 
 # Function to format indices based on their value
 def format_index(i):
@@ -69,67 +73,18 @@ def assign_folds_exact(df, train_ratio=0.7, valid_ratio=0.1, test_ratio=0.2):
 
     return result_df
 
+def build_lmvd_labels():
+    """Build the original label table and fixed 70/10/20 split."""
+    depression_df = pd.DataFrame({'index': [format_index(i) for i in POSITIVE], 'label': 'depression'})
+    normal_df = pd.DataFrame({'index': [format_index(i) for i in NEGATIVE], 'label': 'normal'})
+    labels = pd.concat([depression_df, normal_df], ignore_index=True)
+    return assign_folds_exact(shuffle(labels, random_state=42))
+
+
 if __name__ == '__main__':
-
-    ''' 
-    ## About Dataset
-
-        1.The "Audio_feature" directory stores all extracted audio features.
-
-                Here are the depression category number:
-                - 001-601
-                - 1117-1423 
-
-                and the normal class here:
-                - 0602-1116
-                - 1425-1824
-
-        2.The "Video_feature" directory stores all extracted video features,the number is the same as Audio_feature.
-    
-    '''
-
-    # Define the ranges for depression and normal classes
-    depression_indices = list(range(1, 602)) + list(range(1117, 1424))  # 001-601 and 1117-1423
-    normal_indices = list(range(602, 1117)) + list(range(1425, 1825))   # 0602-1116 and 1425-1824
-
-    ## Format indices as four-digit strings (e.g., '0001', '1117')
-    # depression_indices = [f'{i:04d}' for i in depression_indices]
-    # normal_indices = [f'{i:04d}' for i in normal_indices]
-
-    # Format indices
-    depression_indices = [format_index(i) for i in depression_indices]
-    normal_indices = [format_index(i) for i in normal_indices]
-
-    # Create DataFrames for each class
-    depression_df = pd.DataFrame({'index': depression_indices, 'label': 'depression'})
-    normal_df = pd.DataFrame({'index': normal_indices, 'label': 'normal'})
-
-    # Combine into one DataFrame
-    df = pd.concat([depression_df, normal_df], ignore_index=True)
-
-    # Shuffle the DataFrame
-    df = shuffle(df, random_state=42)
-
-    # Assign folds with exact counts
-    result_df = assign_folds_exact(df, train_ratio=0.7, valid_ratio=0.1, test_ratio=0.2)
-
-    # Save to CSV
+    result_df = build_lmvd_labels()
     output_file = '../data/lmvd-dataset/lmvd_labels.csv'
     result_df.to_csv(output_file, index=False)
     print(f"CSV file saved as {output_file}")
-
-    # Print the distribution to verify
     print("\nDistribution of folds:")
     print(result_df.groupby(['label', 'fold']).size())
-
-    ''' 
-    Distribution of folds:
-        label       fold 
-        depression  test     183
-                    train    635
-                    valid     90
-        normal      test     184
-                    train    640
-                    valid     91
-        dtype: int64
-    '''

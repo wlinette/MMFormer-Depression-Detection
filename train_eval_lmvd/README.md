@@ -28,7 +28,7 @@ dataset/
 python -m datasets_process.prepare_lmvd --data dataset --workers 4
 ```
 
-`prepare_lmvd.py` valida los pares de audio y video. `visual_features()` selecciona un fotograma cada 30 y estandariza sus 136 coordenadas faciales. `assign_splits()` reproduce las particiones fijas con semilla 42. El comando escribe los arreglos visuales en `dataset/lmvd/visual/` y el manifiesto en `dataset/lmvd/lmvd_labels.csv`.
+`prepare_lmvd.py` valida los pares de audio y video. Llama a `extract_features_single()` de `lmvd_extract_npy.py` para seleccionar un fotograma cada 30, estandarizar sus 136 coordenadas faciales y guardar los arreglos en `dataset/lmvd/visual/`. Usa `build_lmvd_labels()` de `lmvd_prepare_labels.py` para generar las particiones fijas con semilla 42 y escribir el manifiesto en `dataset/lmvd/lmvd_labels.csv`.
 
 | Partición | Muestras | Muestras con etiqueta `depression` |
 | --- | ---: | ---: |

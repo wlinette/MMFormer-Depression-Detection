@@ -58,10 +58,10 @@ python -m train_eval_lmvd.train_local \
 
 - `--device auto` elige CUDA, MPS en un Mac compatible o CPU, en ese orden. Fija el dispositivo con `--device cuda`, `--device mps` o `--device cpu`.
 - `--precision auto` usa BF16 si CUDA ofrece soporte nativo y FP32 en los demás casos. Puedes fijar `--precision fp32` explícitamente.
-- `--batch-size` es el tamaño de lote efectivo y debe ser múltiplo de `--micro-batch-size`. Si falta memoria, reduce el microlote a 1. `train_epoch()` acumula los gradientes antes de cada actualización.
+- `--batch-size` es el tamaño de lote efectivo y debe ser múltiplo de `--micro-batch-size`. Si falta memoria, reduce el microlote a 1. El `train_epoch()` compartido en `train_eval/train_val.py` acumula los gradientes antes de cada actualización.
 - `--workers` controla los procesos que cargan datos y por defecto vale `0`. La semilla de entrenamiento es `2025` por defecto.
 
-`evaluate()` calcula la pérdida de validación al final de cada época. El entrenamiento selecciona el checkpoint con mayor F1 macro de validación y desempata por menor pérdida. Al completar la última época configurada, carga el mejor checkpoint y calcula las métricas en `test`.
+El flujo local comparte el recorrido de lotes de validación con el evaluador original y calcula la pérdida de validación al final de cada época. El entrenamiento selecciona el checkpoint con mayor F1 macro de validación y desempata por menor pérdida. Al completar la última época configurada, carga el mejor checkpoint y calcula las métricas en `test`.
 
 ## 4. Pausar y reanudar
 

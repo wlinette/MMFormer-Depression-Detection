@@ -77,10 +77,11 @@ def collate_fn(batch):
     # Convert to PyTorch tensors
     return torch.from_numpy(padded_data).float(), torch.tensor(labels, dtype=torch.long)
 
-def adjust_learning_rate(optimizer, epoch, args):
-    """Sets the learning rate to the initial LR decayed by 10 every 30 epochs
-    """
-    lr_new = args.learning_rate * (0.1 ** (sum(epoch >= np.array(args.lr_steps))))
+def adjust_learning_rate(optimizer, epoch, args, *, steps=None):
+    """Decay the initial learning rate by a factor of ten at each milestone."""
+    milestones = args.lr_steps if steps is None else steps
+    passed = sum(int(epoch >= milestone) for milestone in milestones)
+    lr_new = args.learning_rate * (0.1 ** passed)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr_new
         # param_group['lr'] = opt.learning_rate

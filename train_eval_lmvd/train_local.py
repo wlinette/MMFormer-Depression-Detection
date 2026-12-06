@@ -6,7 +6,6 @@ import math
 import os
 import random
 import time
-from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
 
@@ -18,6 +17,9 @@ from sklearn.metrics import (
 from torch.nn import functional as F
 
 from datasets_process.lmvd_prepared import CLASSES, make_loader, read_manifest
+from train_eval.train_val import iter_eval_batches, train_epoch as train_shared_epoch
+from train_eval.utils import adjust_learning_rate
+
 TARGET = 225
 ARCHITECTURE = "mmfformer-lt-dbc9c2cb3015561ee16bfb424fc6727caadfb74a"
 HISTORY_COLUMNS = ("epoch", "train_loss", "val_loss", "val_f1_macro", "learning_rate")
@@ -25,48 +27,25 @@ RUN_FILES = ("last.pt", "best_model.pt", "best.pt", "history.csv", "metrics.json
 DEVICE_CHOICES = ("auto", "cpu", "cuda", "mps")
 
 
-def forward_batch(model, batch, device, precision):
-    features, labels, mask = [value.to(device) for value in batch]
-    amp = torch.autocast("cuda", dtype=torch.bfloat16) if precision == "bf16" else nullcontext()
-    with amp:
-        logits = model(features, mask).reshape(-1)
-        loss = F.binary_cross_entropy_with_logits(logits.float(), labels, reduction="sum")
-    return loss, logits, labels
+def _binary_loss(logits, labels, _model):
+    return F.binary_cross_entropy_with_logits(logits.reshape(-1).float(), labels.reshape(-1), reduction="sum")
 
 
-def train_epoch(model, loader, optimizer, device, precision, accumulation, epoch, smoke=False):
-    model.train()
-    total_loss, total_samples = 0.0, 0
-    batches = iter(loader)
-    batch_count = math.ceil(len(loader) / accumulation)
-    for step in range(1, batch_count + 1):
-        group = list(islice(batches, accumulation))
-        sample_count = sum(len(batch[1]) for batch in group)
-        optimizer.zero_grad(set_to_none=True)
-        for batch in group:
-            loss, _, _ = forward_batch(model, batch, device, precision)
-            (loss / sample_count).backward()
-            total_loss += loss.detach().item()
-        if not math.isfinite(total_loss):
-            raise FloatingPointError(f"Pérdida no finita en época {epoch}, lote {step}")
-        optimizer.step()
-        total_samples += sample_count
-        if step in (1, batch_count) or step % 10 == 0:
-            print(f"Época {epoch}, lote {step}/{batch_count}, train_loss={total_loss / total_samples:.6f}", flush=True)
-        if smoke:
-            break
-    return total_loss / total_samples
+def train_epoch(model, loader, optimizer, device, precision, accumulation, epoch, smoke=False, *, total_epochs=None):
+    results = train_shared_epoch(
+        model, loader, _binary_loss, optimizer, None, device, epoch, total_epochs or epoch, False,
+        accumulation_steps=accumulation, loss_reduction="sum", precision=precision,
+        max_steps=1 if smoke else None,
+    )
+    return results["loss"]
 
 
-@torch.no_grad()
 def evaluate(model, loader, device, precision):
-    model.eval()
     total_loss, actual, predicted = 0.0, [], []
-    for batch in loader:
-        loss, logits, labels = forward_batch(model, batch, device, precision)
+    for loss, logits, labels in iter_eval_batches(model, loader, _binary_loss, device, precision=precision):
         total_loss += loss.item()
-        actual.extend(labels.int().cpu().tolist())
-        predicted.extend(logits.ge(0).int().cpu().tolist())
+        actual.extend(labels.reshape(-1).int().cpu().tolist())
+        predicted.extend(logits.reshape(-1).ge(0).int().cpu().tolist())
     if not math.isfinite(total_loss):
         raise FloatingPointError("Pérdida de evaluación no finita")
     return total_loss / len(actual), actual, predicted
@@ -274,7 +253,7 @@ def run(args):
         before = time.monotonic()
         train_loss = train_epoch(
             model, make_loader(args.data, records, "train", args.micro_batch_size, args.seed),
-            optimizer, device, precision, 1, first_epoch, smoke=True,
+            optimizer, device, precision, 1, first_epoch, smoke=True, total_epochs=args.epochs,
         )
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -305,11 +284,11 @@ def run(args):
     for epoch in range(first_epoch, args.stop_after_epoch + 1):
         epoch_started = time.monotonic()
         set_seed(args.seed + epoch)
-        for group in optimizer.param_groups:
-            group["lr"] = args.learning_rate * (0.1 ** (int(epoch >= 100) + int(epoch >= 200)))
+        adjust_learning_rate(optimizer, epoch, args, steps=(100, 200))
         train = make_loader(args.data, records, "train", args.micro_batch_size, args.seed + epoch, args.workers)
         train_loss = train_epoch(
             model, train, optimizer, device, precision, args.batch_size // args.micro_batch_size, epoch,
+            total_epochs=args.epochs,
         )
         val_loss, actual, predicted = evaluate(model, validation, device, precision)
         val_f1 = f1_score(actual, predicted, labels=[0, 1], average="macro", zero_division=0)

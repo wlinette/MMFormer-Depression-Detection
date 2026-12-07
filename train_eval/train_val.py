@@ -5,192 +5,138 @@
 #----------------------------------------------------------------
 # imports
 #----------------------------------------------------------------
+import math
+from collections.abc import Sized
+from contextlib import nullcontext
+from itertools import count, islice
+
 import torch
 from tqdm import tqdm
+
 from .utils import ShapeAdapter
+
 adapter = ShapeAdapter()
 
+
+def _forward_batch(net, batch, loss_fn, device, cross_infer, precision):
+    x, y, mask = batch
+    if cross_infer:
+        x = adapter(x)
+    x, y, mask = x.to(device), y.to(device).unsqueeze(1), mask.to(device)
+    amp = torch.autocast("cuda", dtype=torch.bfloat16) if precision == "bf16" else nullcontext()
+    with amp:
+        logits = net(x, mask)
+        loss = loss_fn(logits, y.to(torch.float32), net)
+    return loss, logits, y
+
+
 def train_epoch(
-    net, train_loader, loss_fn, optimizer, lr_scheduler, device, 
-    current_epoch, total_epochs, tqdm_able, cross_infer=False
+    net, train_loader, loss_fn, optimizer, lr_scheduler, device,
+    current_epoch, total_epochs, tqdm_able, cross_infer=False, *,
+    accumulation_steps=1, loss_reduction="mean", precision="fp32", max_steps=None,
 ):
-    """One training epoch.
+    """Train for one epoch, optionally accumulating gradients across batches.
+
+    ``loss_reduction`` describes how ``loss_fn`` reduces one batch. Each
+    optimizer update averages gradients over all examples in its group.
+    ``max_steps`` limits optimizer updates, including in smoke tests.
     """
+    if accumulation_steps < 1 or (max_steps is not None and max_steps < 1):
+        raise ValueError("accumulation_steps and max_steps must be positive")
+    if loss_reduction not in {"mean", "sum"}:
+        raise ValueError("loss_reduction must be 'mean' or 'sum'")
     net.train()
     sample_count = 0
-    running_loss = 0.
+    running_loss = 0.0
     correct_count = 0
+    batches = iter(train_loader)
+    total_steps = math.ceil(len(train_loader) / accumulation_steps) if isinstance(train_loader, Sized) else None
+    if max_steps is not None:
+        total_steps = min(max_steps, total_steps) if total_steps is not None else max_steps
 
     with tqdm(
-        train_loader, desc=f"Training epoch {current_epoch}/{total_epochs}",
-        leave=False, unit="batch", disable=tqdm_able
+        total=total_steps, desc=f"Training epoch {current_epoch}/{total_epochs}",
+        leave=False, unit="step", disable=tqdm_able,
     ) as pbar:
-        for x, y, mask in pbar:
-            # print(f"x shape: {x.shape}, y shape: {y.shape}") # lmvb: torch.Size([16, 2086, 264]), y shape: torch.Size([16])
-            #                                                  # dvlog: x shape: torch.Size([16, 1443, 161]), y shape: torch.Size([16])
-
-            ## doing cross infer
-            if cross_infer:
-                x = adapter(x)
-           
-            x, y, mask = x.to(device), y.to(device).unsqueeze(1), mask.to(device)
-            y_pred = net(x, mask)
-
-            # loss = loss_fn(y_pred, y.to(torch.float32))
-            loss = loss_fn(y_pred, y.to(torch.float32), net)
-            loss.backward()
-            optimizer.step()
+        for step in count(1):
+            group = list(islice(batches, accumulation_steps))
+            if not group:
+                break
+            group_size = sum(len(batch[1]) for batch in group)
             optimizer.zero_grad()
+            for batch in group:
+                loss, logits, labels = _forward_batch(net, batch, loss_fn, device, cross_infer, precision)
+                batch_size = len(labels)
+                if loss_reduction == "sum":
+                    (loss / group_size).backward()
+                    running_loss += loss.item()
+                else:
+                    (loss * (batch_size / group_size)).backward()
+                    running_loss += loss.item() * batch_size
+                predicted = (logits.detach().reshape_as(labels) > 0).int()
+                correct_count += (predicted == labels).sum().item()
+            if not math.isfinite(running_loss):
+                raise FloatingPointError(f"Non-finite loss in epoch {current_epoch}, step {step}")
+            optimizer.step()
+            sample_count += group_size
+            pbar.set_postfix(loss=running_loss / sample_count, acc=correct_count / sample_count,
+                             lr=optimizer.param_groups[0]["lr"], refresh=False)
+            pbar.update()
+            if step == max_steps:
+                break
 
-            sample_count += x.shape[0]
-            running_loss += loss.item() * x.shape[0]
-
-            # binary classification with only one output neuron
-            pred = (y_pred > 0.).int()
-            correct_count += (pred == y).sum().item()
-
-            pbar.set_postfix({
-                "loss": running_loss / sample_count,
-                "acc": correct_count / sample_count,
-                "lr": optimizer.param_groups[0]['lr']
-            })
-
-    if lr_scheduler is not None and isinstance(lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-        lr_scheduler.step(running_loss / sample_count)
+    if not sample_count:
+        raise ValueError("The training loader contains no samples")
+    optimizer.zero_grad()
+    epoch_loss = running_loss / sample_count
+    if isinstance(lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+        lr_scheduler.step(epoch_loss)
     elif lr_scheduler is not None:
         lr_scheduler.step()
-
-    return {
-        "loss": running_loss / sample_count,
-        "acc": correct_count / sample_count,
-    }
+    return {"loss": epoch_loss, "acc": correct_count / sample_count}
 
 
-def val(
-    net, val_loader, loss_fn, device, tqdm_able, cross_infer=False
-):
-    """Test the model on the validation / test set.
-    """
+def iter_eval_batches(net, loader, loss_fn, device, *, cross_infer=False, precision="fp32"):
+    """Yield loss, logits and labels so callers can choose their own metrics."""
     net.eval()
-    sample_count = 0
-    running_loss = 0.
-    TP, FP, TN, FN = 0, 0, 0, 0
+    for batch in loader:
+        with torch.no_grad():
+            result = _forward_batch(net, batch, loss_fn, device, cross_infer, precision)
+        yield result
 
-    with torch.no_grad():
-        with tqdm(
-            val_loader, desc="Validating", leave=False, unit="batch", disable=tqdm_able
-        ) as pbar:
-            for x, y, mask in pbar:
-
-                ## doing cross infer
-                if cross_infer:
-                    x = adapter(x)
-             
-                x, y, mask = x.to(device), y.to(device).unsqueeze(1), mask.to(device)
-                y_pred = net(x, mask)
-
-                # loss = loss_fn(y_pred, y.to(torch.float32))
-                loss = loss_fn(y_pred, y.to(torch.float32), net)
-
-                sample_count += x.shape[0]
-                running_loss += loss.item() * x.shape[0]
-
-                # binary classification with only one output neuron
-                pred = (y_pred > 0.).int()
-                TP += torch.sum((pred == 1) & (y == 1)).item()
-                FP += torch.sum((pred == 1) & (y == 0)).item()
-                TN += torch.sum((pred == 0) & (y == 0)).item()
-                FN += torch.sum((pred == 0) & (y == 1)).item()
-
-                l = running_loss / sample_count
-                precision = TP / (TP + FP) if (TP + FP) > 0 else 0.0
-                recall = TP / (TP + FN) if (TP + FN) > 0 else 0.0
-                f1_score = (
-                    2 * (precision * recall) / (precision + recall) 
-                    if (precision + recall) > 0 else 0.0
-                )
-                accuracy = (
-                    (TP + TN) / sample_count
-                    if sample_count > 0 else 0.0
-                )
-
-                pbar.set_postfix({
-                    "loss": l, "acc": accuracy,
-                    "precision": precision, "recall": recall, "f1": f1_score,
-                })
-
-    l = running_loss / sample_count
-    precision = TP / (TP + FP) if (TP + FP) > 0 else 0.0
-    recall = TP / (TP + FN) if (TP + FN) > 0 else 0.0
-    f1_score = (
-        2 * (precision * recall) / (precision + recall) 
-        if (precision + recall) > 0 else 0.0
-    )
-    accuracy = (
-        (TP + TN) / sample_count
-        if sample_count > 0 else 0.0
-    )
-    return {
-        "loss": l, "acc": accuracy,
-        "precision": precision, "recall": recall, "f1": f1_score,
-    }
 
 def val(
     net, val_loader, loss_fn, device, tqdm_able, msg='additional metrics', cross_infer=False
 ):
     """Test the model on the validation / test set and calculate additional metrics.
     """
-    net.eval()
     sample_count = 0
-    running_loss = 0.
+    running_loss = 0.0
     TP, FP, TN, FN = 0, 0, 0, 0
     true_labels = []
     predicted_labels = []
 
-    with torch.no_grad():
-        with tqdm(
-            val_loader, desc="Validating", leave=False, unit="batch", disable=tqdm_able
-        ) as pbar:
-            for x, y, mask in pbar:
+    batches = iter_eval_batches(net, val_loader, loss_fn, device, cross_infer=cross_infer)
+    total_batches = len(val_loader) if isinstance(val_loader, Sized) else None
+    with tqdm(batches, total=total_batches, desc="Validating", leave=False, unit="batch", disable=tqdm_able) as pbar:
+        for loss, y_pred, y in pbar:
+            sample_count += len(y)
+            running_loss += loss.item() * len(y)
 
-                ## doing cross infer
-                if cross_infer:
-                    # print("x cross infer")
-                    x = adapter(x)
+            pred = (y_pred > 0.).int()
+            TP += torch.sum((pred == 1) & (y == 1)).item()
+            FP += torch.sum((pred == 1) & (y == 0)).item()
+            TN += torch.sum((pred == 0) & (y == 0)).item()
+            FN += torch.sum((pred == 0) & (y == 1)).item()
 
-                x, y, mask = x.to(device), y.to(device).unsqueeze(1), mask.to(device)
-                y_pred = net(x, mask)
+            true_labels.extend(y.cpu().numpy().flatten().tolist())
+            predicted_labels.extend(pred.cpu().numpy().flatten().tolist())
 
-                loss = loss_fn(y_pred, y.to(torch.float32), net)
-
-                sample_count += x.shape[0]
-                running_loss += loss.item() * x.shape[0]
-
-                pred = (y_pred > 0.).int()
-                TP += torch.sum((pred == 1) & (y == 1)).item()
-                FP += torch.sum((pred == 1) & (y == 0)).item()
-                TN += torch.sum((pred == 0) & (y == 0)).item()
-                FN += torch.sum((pred == 0) & (y == 1)).item()
-
-                true_labels.extend(y.cpu().numpy().flatten().tolist())
-                predicted_labels.extend(pred.cpu().numpy().flatten().tolist())
-
-                l = running_loss / sample_count
-                precision = TP / (TP + FP) if (TP + FP) > 0 else 0.0
-                recall = TP / (TP + FN) if (TP + FN) > 0 else 0.0
-                f1_score = (
-                    2 * (precision * recall) / (precision + recall)
-                    if (precision + recall) > 0 else 0.0
-                )
-                accuracy = (
-                    (TP + TN) / sample_count
-                    if sample_count > 0 else 0.0
-                )
-
-                pbar.set_postfix({
-                    "loss": l, "acc": accuracy,
-                    "precision": precision, "recall": recall, "f1": f1_score,
-                })
+            precision = TP / (TP + FP) if (TP + FP) > 0 else 0.0
+            recall = TP / (TP + FN) if (TP + FN) > 0 else 0.0
+            f1_score = 2 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
+            pbar.set_postfix(loss=running_loss / sample_count, acc=(TP + TN) / sample_count,
+                             precision=precision, recall=recall, f1=f1_score)
 
     l = running_loss / sample_count
     precision = TP / (TP + FP) if (TP + FP) > 0 else 0.0

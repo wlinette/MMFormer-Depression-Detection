@@ -28,7 +28,7 @@ dataset/
 python -m datasets_process.prepare_lmvd --data dataset --workers 4
 ```
 
-`prepare_lmvd.py` valida los pares de audio y video. `visual_features()` selecciona un fotograma cada 30 y estandariza sus 136 coordenadas faciales. `assign_splits()` reproduce las particiones fijas con semilla 42. El comando escribe los arreglos visuales en `dataset/lmvd/visual/` y el manifiesto en `dataset/lmvd/lmvd_labels.csv`.
+`prepare_lmvd.py` valida los pares de audio y video. Llama a `extract_features_single()` de `lmvd_extract_npy.py` para seleccionar un fotograma cada 30, estandarizar sus 136 coordenadas faciales y guardar los arreglos en `dataset/lmvd/visual/`. Usa `build_lmvd_labels()` de `lmvd_prepare_labels.py` para generar las particiones fijas con semilla 42 y escribir el manifiesto en `dataset/lmvd/lmvd_labels.csv`.
 
 | Partición | Muestras | Muestras con etiqueta `depression` |
 | --- | ---: | ---: |
@@ -58,10 +58,10 @@ python -m train_eval_lmvd.train_local \
 
 - `--device auto` elige CUDA, MPS en un Mac compatible o CPU, en ese orden. Fija el dispositivo con `--device cuda`, `--device mps` o `--device cpu`.
 - `--precision auto` usa BF16 si CUDA ofrece soporte nativo y FP32 en los demás casos. Puedes fijar `--precision fp32` explícitamente.
-- `--batch-size` es el tamaño de lote efectivo y debe ser múltiplo de `--micro-batch-size`. Si falta memoria, reduce el microlote a 1. `train_epoch()` acumula los gradientes antes de cada actualización.
+- `--batch-size` es el tamaño de lote efectivo y debe ser múltiplo de `--micro-batch-size`. Si falta memoria, reduce el microlote a 1. El `train_epoch()` compartido en `train_eval/train_val.py` acumula los gradientes antes de cada actualización.
 - `--workers` controla los procesos que cargan datos y por defecto vale `0`. La semilla de entrenamiento es `2025` por defecto.
 
-`evaluate()` calcula la pérdida de validación al final de cada época. El entrenamiento selecciona el checkpoint con mayor F1 macro de validación y desempata por menor pérdida. Al completar la última época configurada, carga el mejor checkpoint y calcula las métricas en `test`.
+El flujo local comparte el recorrido de lotes de validación con el evaluador original y calcula la pérdida de validación al final de cada época. El entrenamiento selecciona el checkpoint con mayor F1 macro de validación y desempata por menor pérdida. Al completar la última época configurada, carga el mejor checkpoint y calcula las métricas en `test`.
 
 ## 4. Pausar y reanudar
 

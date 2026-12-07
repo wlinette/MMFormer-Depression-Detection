@@ -5,3 +5,5 @@ pandas>=2.2
 scikit-learn>=1.4
 timm==0.4.5
 einops>=0.8
+tqdm>=4.66
+termcolor>=2.4

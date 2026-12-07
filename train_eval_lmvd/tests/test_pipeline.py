@@ -1,7 +1,10 @@
+import copy
 import csv
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +12,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from datasets_process.lmvd_extract_npy import extract_features_single
 from datasets_process.lmvd_prepared import SPLITS, PreparedLMVD, collate, read_manifest
 from datasets_process.prepare_lmvd import LANDMARKS, assign_splits, prepare_pair
 from train_eval_lmvd import evaluate_lmvd, train_local
@@ -50,6 +54,13 @@ class PipelineTests(unittest.TestCase):
             prepare_pair(audio, video, target)
             self.assertEqual(target.stat().st_mtime_ns, modified)
             processed = np.load(target)
+            original_output = root / "original.npy"
+            with redirect_stdout(io.StringIO()):
+                extract_features_single(video, original_output)
+            original = np.load(original_output)
+            self.assertEqual(original.dtype, np.float64)
+            self.assertEqual(processed.dtype, np.float32)
+            np.testing.assert_array_equal(processed, original.astype(np.float32))
             np.testing.assert_allclose(processed[0], (values - values.mean()) / values.std(), atol=1e-7)
             np.testing.assert_array_equal(processed[1], 0)
             np.testing.assert_allclose(processed[2], processed[0][::-1])
@@ -59,6 +70,34 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(tuple(x.shape), (2, 3, 264))
             self.assertEqual(y.tolist(), [1, 0])
             self.assertEqual(mask.tolist(), [[True, True, True], [True, True, False]])
+
+    def test_accumulation_averages_the_actual_number_of_samples(self):
+        class SmallModel(torch.nn.Linear):
+            def forward(self, features, mask):
+                return super().forward(features * mask)
+
+        model = SmallModel(1, 1, bias=False)
+        with torch.no_grad():
+            model.weight.fill_(0.1)
+        reference = copy.deepcopy(model)
+        features = torch.arange(5, dtype=torch.float32).unsqueeze(1)
+        labels = torch.tensor([0., 1., 0., 1., 0.])
+        mask = torch.ones_like(features, dtype=torch.bool)
+        batches = list(zip(features.split(2), labels.split(2), mask.split(2)))
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+        reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
+        expected_loss = 0.0
+        for inputs, targets, valid in zip(features.split(4), labels.split(4), mask.split(4)):
+            reference_optimizer.zero_grad()
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(
+                reference(inputs, valid).squeeze(1), targets,
+            )
+            loss.backward()
+            reference_optimizer.step()
+            expected_loss += loss.item() * len(targets)
+        actual_loss = train_local.train_epoch(model, batches, optimizer, torch.device("cpu"), "fp32", 2, 1)
+        torch.testing.assert_close(model.weight, reference.weight)
+        self.assertAlmostEqual(actual_loss, expected_loss / len(labels), places=6)
 
     def test_pause_resume_and_evaluate(self):
         class SmallModel(torch.nn.Module):
